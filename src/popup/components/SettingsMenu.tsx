@@ -15,7 +15,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { send } from "@/lib/messages";
-import type { EnteStatus, IntegrationStatus } from "@/lib/messages";
+import type { EnteStatus, IntegrationStatus, VaultState } from "@/lib/messages";
+import { PinSettings } from "./PinSettings";
 import type { Settings } from "@/types";
 import { cn } from "@/lib/utils";
 import {
@@ -247,8 +248,8 @@ function RootView({
       <Section title="Security">
         <NavRow
           icon={<KeyRound className="size-3.5" />}
-          title="Master password"
-          description="Change your master password"
+          title="Master password & PIN"
+          description="Manage how you unlock the vault"
           onClick={() => onNavigate("security")}
         />
       </Section>
@@ -398,10 +399,17 @@ function SecurityView() {
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [pinAvailable, setPinAvailable] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<
     { kind: "ok" | "err"; text: string } | null
   >(null);
+
+  useEffect(() => {
+    void send<VaultState>({ kind: "getState" }).then((res) => {
+      if (res.ok) setPinAvailable(res.data.pinAvailable);
+    });
+  }, []);
 
   function reset() {
     setOldPassword("");
@@ -438,6 +446,7 @@ function SecurityView() {
       return;
     }
     setMessage({ kind: "ok", text: "Password changed." });
+    setPinAvailable(false);
     reset();
   }
 
@@ -500,6 +509,9 @@ function SecurityView() {
           </Alert>
         )}
       </div>
+      {pinAvailable !== null && (
+        <PinSettings pinAvailable={pinAvailable} onPinChange={setPinAvailable} disabled={busy} />
+      )}
     </div>
   );
 }

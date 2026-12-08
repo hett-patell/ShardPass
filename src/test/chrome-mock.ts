@@ -2,6 +2,9 @@
  * service worker in a Node test environment. Install BEFORE importing
  * `@/background/index` (use a dynamic import). */
 
+const EXTENSION_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
+
 type MessageListener = (
   msg: unknown,
   sender: unknown,
@@ -13,6 +16,7 @@ export interface ChromeMock {
   session: Map<string, unknown>;
   sendMessage<T = unknown>(
     msg: unknown,
+    sender?: Partial<chrome.runtime.MessageSender>,
   ): Promise<{ ok: true; data: T } | { ok: false; error: string }>;
 }
 
@@ -51,6 +55,8 @@ export function installChromeMock(): ChromeMock {
     },
     idle: { onStateChanged: { addListener() {} } },
     runtime: {
+      id: EXTENSION_ID,
+      getURL: (path: string) => `${EXTENSION_ORIGIN}/${path}`,
       onMessage: {
         addListener(fn: MessageListener) {
           messageListeners.push(fn);
@@ -62,11 +68,12 @@ export function installChromeMock(): ChromeMock {
   return {
     local,
     session,
-    sendMessage(msg) {
+    sendMessage(msg, sender = {}) {
       return new Promise((resolve) => {
         const listener = messageListeners[0];
         if (!listener) throw new Error("background did not register a message listener");
-        listener(msg, { url: "popup" }, (res) => resolve(res as never));
+        const popup = { id: EXTENSION_ID, url: `${EXTENSION_ORIGIN}/src/popup/index.html` };
+        listener(msg, { ...popup, ...sender }, (res) => resolve(res as never));
       });
     },
   };

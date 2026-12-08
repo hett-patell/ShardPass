@@ -1,4 +1,5 @@
 import "./sw-shims";
+import { readPin, removePin, setPin, unlockVaultWithPin } from "./pin";
 import type { Account, Vault, EncryptedVault, EnteIntegration, EntePendingChange } from "@/types";
 import {
   base64ToBytes,
@@ -31,6 +32,7 @@ import {
   isValidBase32,
 } from "@/lib/totp";
 import { getDomainParts } from "@/lib/detect";
+import { isValidPin } from "@/lib/messages";
 import type { AccountWithCode, EnteStatus, LockState, Message, Response } from "@/lib/messages";
 import { log, error as logError } from "@/lib/log";
 import { enqueuePending } from "@/lib/ente/queue";
@@ -70,6 +72,15 @@ const session: SessionState = {
   vault: null,
   unlockedAt: 0,
 };
+
+// Serialize credential changes and locking so PIN attempts cannot race each other.
+let pendingVaultOperation: Promise<unknown> = Promise.resolve();
+
+function runVaultOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = pendingVaultOperation.then(operation);
+  pendingVaultOperation = result.catch(() => {});
+  return result;
+}
 
 const AUTO_LOCK_ALARM = "auth-auto-lock";
 const ENTE_SYNC_ALARM = "ente-auto-sync";
@@ -140,6 +151,17 @@ async function lock(reason: string): Promise<void> {
   await chrome.alarms.clear(AUTO_LOCK_ALARM);
   await clearSessionKey();
   await clearPending2FA();
+}
+
+async function openUnlockedVault(vault: Vault, key: CryptoKey): Promise<Response> {
+  await persistSessionKey(key);
+  session.key = key;
+  session.vault = vault;
+  session.unlockedAt = Date.now();
+  await scheduleAutoLock();
+  await scheduleEnteSync();
+  void doEnteSync();
+  return { ok: true, data: { state: "unlocked" as const } };
 }
 
 /* ── Ente helpers ──────────────────────────────────────────── */
@@ -272,23 +294,16 @@ async function tryRestoreSession(): Promise<void> {
   }
 }
 
-void tryRestoreSession();
+void runVaultOperation(tryRestoreSession);
 
 chrome.idle.onStateChanged.addListener(async (newState) => {
   log("bg:idle", `state -> ${newState}`);
-  if (newState === "locked" && session.key) {
-    const settings = await getSettings();
-    if (settings.lockOnScreenLock) {
-      await lock("screen lock");
-    }
+  if (newState === "locked") {
+    await runVaultOperation(async () => {
+      if (session.key && (await getSettings()).lockOnScreenLock) await lock("screen lock");
+    });
   }
 });
-
-async function getLockState(): Promise<LockState> {
-  if (session.key && session.vault) return "unlocked";
-  const enc = await getEncryptedVault();
-  return enc ? "locked" : "no_vault";
-}
 
 function ensureUnlocked(): void {
   if (!session.key || !session.vault) {
@@ -348,13 +363,34 @@ function makeAccountWithCode(acc: Account): AccountWithCode {
   };
 }
 
-async function handle(msg: Message): Promise<Response> {
-  await tryRestoreSession();
+function isPopupSender(sender: chrome.runtime.MessageSender): boolean {
+  return sender.id === chrome.runtime.id &&
+    sender.url?.split(/[?#]/u, 1)[0] === chrome.runtime.getURL("src/popup/index.html");
+}
+
+async function handle(msg: Message, sender: chrome.runtime.MessageSender): Promise<Response> {
+  const pinRequest = msg.kind === "setPin" || msg.kind === "removePin" || msg.kind === "unlockWithPin";
+  if (pinRequest && !isPopupSender(sender)) {
+    return { ok: false, error: "PIN settings and unlock are available from the extension popup." };
+  }
+  if (pinRequest || msg.kind === "setup" || msg.kind === "unlock" || msg.kind === "lock" || msg.kind === "changePassword") {
+    return runVaultOperation(async () => {
+      await tryRestoreSession();
+      return handleMessage(msg, sender);
+    });
+  }
+  await runVaultOperation(tryRestoreSession);
+  return handleMessage(msg, sender);
+}
+
+async function handleMessage(msg: Message, sender: chrome.runtime.MessageSender): Promise<Response> {
   switch (msg.kind) {
     case "getState": {
-      const state = await getLockState();
+      const vault = await getEncryptedVault();
+      const state = session.key && session.vault ? "unlocked" : vault ? "locked" : "no_vault";
       const settings = await getSettings();
-      return { ok: true, data: { state, settings } };
+      const pinAvailable = vault !== null && isPopupSender(sender) && (await readPin(vault.salt)) !== null;
+      return { ok: true, data: { state, settings, pinAvailable } };
     }
 
     case "setup": {
@@ -384,14 +420,37 @@ async function handle(msg: Message): Promise<Response> {
         return { ok: false, error: "Invalid password" };
       }
       resetUnlockAttempts();
-      session.key = result.key;
-      session.vault = result.vault;
-      session.unlockedAt = Date.now();
-      await persistSessionKey(result.key);
-      await scheduleAutoLock();
-      await scheduleEnteSync();
-      void doEnteSync();
-      return { ok: true, data: { state: "unlocked" as LockState } };
+      return openUnlockedVault(result.vault, result.key);
+    }
+
+    case "setPin": {
+      ensureUnlocked();
+      if (!isValidPin(msg.pin)) {
+        return { ok: false, error: "Use at least 4 characters and at most 64 bytes." };
+      }
+      const vault = await getEncryptedVault();
+      if (!vault) return { ok: false, error: "No vault found." };
+      await setPin(msg.pin, vault.salt, session.key!);
+      return { ok: true, data: null };
+    }
+
+    case "removePin": {
+      ensureUnlocked();
+      await removePin();
+      return { ok: true, data: null };
+    }
+
+    case "unlockWithPin": {
+      if (session.key) return { ok: true, data: { state: "unlocked" } };
+      const encrypted = await getEncryptedVault();
+      const pin = encrypted ? await readPin(encrypted.salt) : null;
+      if (!encrypted || !pin) {
+        return { ok: false, error: "PIN unlock is unavailable. Use your master password." };
+      }
+      if (!isValidPin(msg.pin, 1)) return { ok: false, error: "Enter a PIN of at most 64 bytes." };
+      const result = await unlockVaultWithPin(msg.pin, encrypted, pin);
+      if (!result.ok) return result;
+      return openUnlockedVault(result.vault, result.key);
     }
 
     case "lock": {
@@ -833,6 +892,7 @@ async function handle(msg: Message): Promise<Response> {
         iterations: CRYPTO_PARAMS.PBKDF2_ITERATIONS,
         updatedAt: Date.now(),
       };
+      await removePin();
       await setEncryptedVault(updated);
       session.key = newKey;
       await persistSessionKey(newKey);
@@ -850,7 +910,7 @@ async function handle(msg: Message): Promise<Response> {
 chrome.runtime.onMessage.addListener((msg: Message, sender, sendResponse) => {
   const t0 = performance.now();
   log("bg:rx", `← ${msg?.kind ?? "unknown"} from`, sender?.url || sender?.id || "popup");
-  void handle(msg)
+  void handle(msg, sender)
     .then((res) => {
       const ms = (performance.now() - t0).toFixed(1);
       if (res.ok) {
@@ -872,7 +932,7 @@ chrome.runtime.onMessage.addListener((msg: Message, sender, sendResponse) => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === AUTO_LOCK_ALARM) void lock("auto-lock alarm");
+  if (alarm.name === AUTO_LOCK_ALARM) void runVaultOperation(() => lock("auto-lock alarm"));
   if (alarm.name === ENTE_SYNC_ALARM) {
     log("bg:ente", "auto-sync alarm fired");
     void doEnteSync();

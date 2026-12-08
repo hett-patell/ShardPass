@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { installChromeMock, type ChromeMock } from "@/test/chrome-mock";
 import {
   bytesToBase64,
@@ -7,7 +7,7 @@ import {
   randomBytes,
 } from "@/lib/crypto";
 import type { Account, EncryptedVault, Vault } from "@/types";
-import type { AccountWithCode } from "@/lib/messages";
+import type { AccountWithCode, VaultState } from "@/lib/messages";
 
 const PASSWORD = "main-vault-password";
 const FOREIGN_PASSWORD = "attacker-backup-pw";
@@ -155,4 +155,89 @@ describe("background message handlers", () => {
     expect(res.data.merged).toBe(false);
     expect(res.data.count).toBe(1);
   }, 30_000);
+});
+
+describe("PIN unlock", () => {
+  const PIN = "123456";
+
+  beforeEach(async () => {
+    await mock.sendMessage({ kind: "lock" });
+    mock.local.clear();
+    expect(await mock.sendMessage({ kind: "setup", password: PASSWORD })).toMatchObject({ ok: true });
+  });
+
+  test("unlocks an existing vault and keeps the PIN out of its backup", async () => {
+    const original = mock.local.get("vault") as EncryptedVault;
+    expect(await mock.sendMessage({ kind: "setPin", pin: PIN })).toMatchObject({ ok: true });
+    expect(mock.local.get("vault")).toEqual(original);
+
+    const backup = await mock.sendMessage<string>({ kind: "exportVault" });
+    expect(backup).toEqual({
+      ok: true, data: JSON.stringify({ type: "shardpass-export", ...original }),
+    });
+
+    await mock.sendMessage({ kind: "lock" });
+    expect(await mock.sendMessage<VaultState>({ kind: "getState" })).toMatchObject({
+      ok: true, data: { state: "locked", pinAvailable: true },
+    });
+    expect(await mock.sendMessage({ kind: "unlockWithPin", pin: PIN })).toMatchObject({
+      ok: true, data: { state: "unlocked" },
+    });
+    expect(await mock.sendMessage<VaultState>({ kind: "getState" })).toMatchObject({
+      ok: true, data: { state: "unlocked" },
+    });
+    expect(mock.session.has("session_key")).toBe(true);
+
+    expect(await mock.sendMessage({ kind: "removePin" })).toMatchObject({ ok: true });
+    expect(await mock.sendMessage<VaultState>({ kind: "getState" })).toMatchObject({
+      ok: true, data: { pinAvailable: false },
+    });
+  });
+
+  test("counts overlapping wrong PIN submissions and allows password fallback", async () => {
+    await mock.sendMessage({ kind: "setPin", pin: PIN });
+    await mock.sendMessage({ kind: "lock" });
+
+    const attempts = await Promise.all(
+      ["0", "1111", "2222", "3333", "4444"].map((pin) =>
+        mock.sendMessage({ kind: "unlockWithPin", pin }),
+      ),
+    );
+    expect(attempts.slice(0, 4)).toEqual(Array(4).fill({ ok: false, error: "Incorrect PIN." }));
+    expect(attempts[4]).toEqual({
+      ok: false, error: "PIN removed after five incorrect attempts. Use your master password.",
+    });
+    expect(await mock.sendMessage<VaultState>({ kind: "getState" })).toMatchObject({
+      ok: true, data: { state: "locked", pinAvailable: false },
+    });
+    expect(await mock.sendMessage({ kind: "unlockWithPin", pin: PIN })).toMatchObject({ ok: false });
+    expect(await mock.sendMessage({ kind: "unlock", password: PASSWORD })).toMatchObject({ ok: true });
+  });
+
+  test("rejects PIN requests from content scripts and requires an unlocked vault for setup", async () => {
+    const contentScript = { url: "https://example.com/" };
+    expect(await mock.sendMessage({ kind: "setPin", pin: PIN }, contentScript)).toMatchObject({ ok: false });
+    await mock.sendMessage({ kind: "lock" });
+    expect(await mock.sendMessage({ kind: "setPin", pin: PIN })).toMatchObject({ ok: false });
+    await mock.sendMessage({ kind: "unlock", password: PASSWORD });
+    await mock.sendMessage({ kind: "setPin", pin: PIN });
+    expect(await mock.sendMessage({ kind: "removePin" }, contentScript)).toMatchObject({ ok: false });
+    await mock.sendMessage({ kind: "lock" });
+    expect(await mock.sendMessage({ kind: "unlockWithPin", pin: PIN }, contentScript)).toMatchObject({ ok: false });
+    expect(await mock.sendMessage({ kind: "unlockWithPin", pin: PIN })).toMatchObject({ ok: true });
+  });
+
+  test("changing the master password clears the PIN", async () => {
+    const newPassword = "new-master-password";
+    await mock.sendMessage({ kind: "setPin", pin: PIN });
+    expect(await mock.sendMessage({
+      kind: "changePassword", oldPassword: PASSWORD, newPassword,
+    })).toMatchObject({ ok: true });
+    await mock.sendMessage({ kind: "lock" });
+    expect(await mock.sendMessage<VaultState>({ kind: "getState" })).toMatchObject({
+      ok: true, data: { state: "locked", pinAvailable: false },
+    });
+    expect(await mock.sendMessage({ kind: "unlockWithPin", pin: PIN })).toMatchObject({ ok: false });
+    expect(await mock.sendMessage({ kind: "unlock", password: newPassword })).toMatchObject({ ok: true });
+  });
 });

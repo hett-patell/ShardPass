@@ -5,27 +5,41 @@ import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
 import { Label } from "@/components/ui/label";
 
-export function UnlockScreen({ onUnlocked }: { onUnlocked: () => void }) {
-  const [password, setPassword] = useState("");
+export function UnlockScreen({
+  pinAvailable,
+  onStateChange,
+}: {
+  pinAvailable: boolean;
+  onStateChange: () => void;
+}) {
+  const [usePassword, setUsePassword] = useState(false);
+  const [credential, setCredential] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const usingPin = pinAvailable && !usePassword;
+  const label = usingPin ? "PIN" : "Master password";
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setBusy(true);
-    const res = await send({ kind: "unlock", password });
+    const res = await send(usingPin
+      ? { kind: "unlockWithPin", pin: credential }
+      : { kind: "unlock", password: credential });
     setBusy(false);
+    setCredential("");
     if (!res.ok) {
-      // Surface the real error — e.g. the rate-limit lockout message —
-      // instead of always claiming the password was wrong.
-      setError(
-        res.error === "Invalid password" ? "Incorrect master password" : res.error,
-      );
-      setPassword("");
+      setError(res.error === "Invalid password" ? "Incorrect master password" : res.error);
+      if (usingPin) onStateChange();
       return;
     }
-    onUnlocked();
+    onStateChange();
+  }
+
+  function switchUnlockMethod() {
+    setUsePassword(usingPin);
+    setCredential("");
+    setError(null);
   }
 
   return (
@@ -56,21 +70,22 @@ export function UnlockScreen({ onUnlocked }: { onUnlocked: () => void }) {
             Vault locked
           </h1>
           <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
-            Enter your master password to continue.
+            {usingPin ? "Enter your PIN to continue." : "Enter your master password to continue."}
           </p>
         </div>
 
         {/* Form */}
         <form className="space-y-3" onSubmit={onSubmit}>
           <div className="space-y-1.5">
-            <Label>Master password</Label>
+            <Label htmlFor="vault-unlock-credential">{label}</Label>
             <Input
+              id="vault-unlock-credential"
               autoFocus
               type="password"
               autoComplete="off"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter your password"
+              value={credential}
+              onChange={(e) => setCredential(e.target.value)}
+              placeholder={usingPin ? "Enter your PIN" : "Enter your password"}
               className="h-9"
             />
           </div>
@@ -79,12 +94,17 @@ export function UnlockScreen({ onUnlocked }: { onUnlocked: () => void }) {
 
           <Button
             type="submit"
-            disabled={busy || !password}
+            disabled={busy || !credential}
             className="mt-1 w-full"
             size="lg"
           >
             {busy ? "Unlocking…" : "Unlock vault"}
           </Button>
+          {pinAvailable && (
+            <Button type="button" variant="ghost" className="w-full" disabled={busy} onClick={switchUnlockMethod}>
+              {usingPin ? "Use master password" : "Use PIN"}
+            </Button>
+          )}
         </form>
 
         {/* Footer info */}

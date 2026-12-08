@@ -3,6 +3,16 @@ import { log, error as logError } from "@/lib/log";
 
 export type LockState = "no_vault" | "locked" | "unlocked";
 
+export interface VaultState {
+  state: LockState;
+  pinAvailable: boolean;
+}
+
+export function isValidPin(pin: unknown, minimumLength = 4): pin is string {
+  return typeof pin === "string" && pin.length <= 64 &&
+    Array.from(pin).length >= minimumLength && new TextEncoder().encode(pin).length <= 64;
+}
+
 export interface AccountWithCode {
   id: string;
   issuer: string;
@@ -19,6 +29,9 @@ export type Message =
   | { kind: "getState" }
   | { kind: "setup"; password: string }
   | { kind: "unlock"; password: string }
+  | { kind: "unlockWithPin"; pin: string }
+  | { kind: "setPin"; pin: string }
+  | { kind: "removePin" }
   | { kind: "lock" }
   | { kind: "listAccounts" }
   | { kind: "addAccount"; account: Omit<Account, "id" | "createdAt"> }
@@ -104,6 +117,7 @@ export function send<T = unknown>(msg: Message): Promise<Response<T>> {
 }
 
 function summarize(msg: Message): unknown {
+  if (msg.kind === "setPin" || msg.kind === "unlockWithPin") return undefined;
   if (msg.kind === "setup" || msg.kind === "unlock") {
     return { passwordLen: msg.password.length };
   }

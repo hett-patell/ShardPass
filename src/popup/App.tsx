@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check } from "lucide-react";
 import { send } from "@/lib/messages";
-import type { LockState } from "@/lib/messages";
+import type { VaultState } from "@/lib/messages";
 import { getDetachedView } from "@/lib/detached";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -12,20 +12,19 @@ import { ImportExportDialog } from "./components/ImportExportDialog";
 import { DetachedQRImport } from "./components/DetachedQRImport";
 
 export function App() {
-  const [state, setState] = useState<LockState | "loading">("loading");
+  const [vaultState, setVaultState] = useState<VaultState | null>(null);
   const detached = getDetachedView();
 
   const refresh = useCallback(async () => {
-    const res = await send<{ state: LockState }>({ kind: "getState" });
-    if (res.ok) setState(res.data.state);
-    else setState("locked");
+    const res = await send<VaultState>({ kind: "getState" });
+    setVaultState(res.ok ? res.data : { state: "locked", pinAvailable: false });
   }, []);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  if (state === "loading") {
+  if (!vaultState) {
     return (
       <div className="flex h-full items-center justify-center">
         <div className="flex items-center gap-2 code-mono text-[10.5px] text-muted-foreground">
@@ -38,8 +37,8 @@ export function App() {
 
   return (
     <TooltipProvider delayDuration={300}>
-      {state === "no_vault" ? <SetupScreen onSetupDone={refresh} /> :
-       state === "locked" ? <UnlockScreen onUnlocked={refresh} /> :
+      {vaultState.state === "no_vault" ? <SetupScreen onSetupDone={refresh} /> :
+       vaultState.state === "locked" ? <UnlockScreen pinAvailable={vaultState.pinAvailable} onStateChange={refresh} /> :
        detached === "io" ? <DetachedImportExport /> :
        detached === "qr" ? <DetachedQRImport /> :
        <AccountList onLocked={refresh} />}
